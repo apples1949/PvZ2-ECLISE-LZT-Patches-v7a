@@ -1,0 +1,4 @@
+release/*.apk
+__pycache__/
+*.pyc
+*.bak
