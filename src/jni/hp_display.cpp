@@ -41,6 +41,7 @@
 #include "offsets.h"
 #include "rfl_features.h"
 #include "settings/settings_framework.h"
+#include "zombie_vptr_table.h"
 
 extern bool view_angle_state_high();
 
@@ -64,6 +65,34 @@ constexpr uintptr_t PLANT_HEALTH     = 216; // int
 constexpr uintptr_t PLANT_HEALTH_MAX = 220; // int
 constexpr uintptr_t PLANT_HEALTH_F32 = 132; // float m_PlantHealth
 
+// ---- Zombie（v7a）逆向偏移，证据见 work/newfeat/hp/z_fields/REPORT.md 与 z_enum/REPORT.md ----
+// 枚举：BoardEntity 每帧 Update 共享槽 17（base+0x30AE28）。Board::Update 遍历 PVZDB
+// 表 67（当前存活 Zombie 弱引用全集），对每个对象调用该槽；128/128 个 Zombie 派生
+// vtable 的槽 17 均为 0x30AE28。LawnMower/Plant/GridItem 等也走这里，故必须用白名单过滤。
+constexpr uintptr_t OFF_ZOMBIE_UPDATE_SLOT   = 0x30AE28; // ARM A32: int f(Zombie* this)
+constexpr uintptr_t OFF_BOARD_ENTITY_DRAW    = 0x30AF28; // ARM A32: int f(BoardEntity* this, Graphics* g)
+constexpr uintptr_t Z_RAW_X = 20;          // float BoardEntity rawX
+constexpr uintptr_t Z_RAW_Y = 24;          // float BoardEntity rawY（脚底/地面锚点）
+constexpr uintptr_t Z_HEIGHT = 28;         // float z（离地高度；Draw 用 rawY-z）
+constexpr uintptr_t Z_HELM_TYPE = 100;     // int m_helm（0=无头盔）
+constexpr uintptr_t Z_HELM_HP = 104;       // float m_helmHitpoints
+constexpr uintptr_t Z_STATE = 136;         // int 状态（死亡/移除 3..8,14）
+constexpr uintptr_t Z_FLAGS = 240;         // uint m_zombieFlags（bit21=0x200000 已判死/秒杀）
+constexpr uintptr_t Z_HP = 248;            // float m_hitpoints
+constexpr uintptr_t Z_HP_MAX = 252;        // float m_maxHitpoints
+constexpr uintptr_t Z_HELM_HP_MAX = 288;   // float m_maxHelmHitpoints（破盔不清零，仅日志/上限参考）
+constexpr uintptr_t Z_ARMOR_BEGIN = 404;   // std::vector<RtWeakPtr<Armor>> begin/end/cap
+constexpr uintptr_t Z_ARMOR_END = 408;
+constexpr uintptr_t Z_BEING_DESTROYED = 764; // uint8 m_isBeingDestroyed
+constexpr uintptr_t Z_WAS_MOWED_DOWN = 765;  // uint8 m_wasMowedDown
+constexpr uintptr_t ARMOR_HEALTH = 40;       // float Armor::m_health
+constexpr uintptr_t ARMOR_HEALTH_MAX = 44;   // float Armor::m_maxHealth
+constexpr uintptr_t ARMOR_FLAGS_OVERRIDE = 56; // uint Armor::m_armorFlagsOverride（bit3=不计入）
+constexpr uint32_t Z_FLAG_DOOMED = 0x00200000u;
+constexpr int kMaxZombies = 128;       // 单帧快照上限
+constexpr int kMaxArmorPerZombie = 8;  // 每只僵尸复制的护甲弱引用上限
+constexpr float kZombieHeadLiftTiles = 1.15f; // 数字底边位于脚底上方多少“整格高”（由真机截图反推）
+
 
 // 植物本帧是否实际被绘制：Plant::Draw = v7a sub_EEC318（vtable slot28）。
 // 奖励/过关道具展示、暂停等界面不绘制棋盘植物时，血量浮层也必须隐藏。
@@ -80,6 +109,114 @@ __attribute__((noinline)) int hk_plant_draw_brief(uintptr_t self, uintptr_t gfx)
 }
 
 // RtWeakPtr 解析辅助（9.8.1 v7a；被编译器内联到所有弱引用使用点的公共子函数）
+// ---- Zombie：Update 槽采集标量快照（热路径内不分配、加锁、写日志、调游戏 API）----
+extern uintptr_t g_base;
+using BoardEntityUpdateFn = int (*)(uintptr_t self);
+using BoardEntityDrawFn   = int (*)(uintptr_t self, uintptr_t gfx);
+static BoardEntityUpdateFn g_origBoardEntityUpdate = nullptr;
+static BoardEntityDrawFn g_origBoardEntityDraw = nullptr;
+alignas(32) uint8_t g_zUpdateTramp[lzt_hooks::TRAMPOLINE_SIZE] = {};
+alignas(32) uint8_t g_entityDrawTramp[lzt_hooks::TRAMPOLINE_SIZE] = {};
+static unsigned long long g_lastZombieDrawSeq = 0;
+static std::atomic<unsigned> g_entityDrawCount{0};
+static unsigned g_zCapturedTotal = 0; // 诊断累计（主线程写）
+
+struct ZombieSnap {
+    uintptr_t self;
+    uint32_t vptrRel;
+    int32_t state;
+    uint32_t flags;
+    int32_t helmType;
+    uint8_t beingDestroyed;
+    uint8_t mowedDown;
+    uint8_t armorCount;
+    uint8_t armorTruncated;
+    float hp;
+    float hpMax;
+    float helmHp;
+    float helmHpMax;
+    float rawX;
+    float rawY;
+    float z;
+    uint64_t armorHandles[kMaxArmorPerZombie]; // 复制 RtWeakPtr 句柄，不在 hook 内解析
+};
+static ZombieSnap g_zSnaps[kMaxZombies];
+static volatile int g_zSnapCount = 0;
+
+inline uint32_t z_rd_u32(uintptr_t p) { return *reinterpret_cast<volatile uint32_t*>(p); }
+inline int32_t z_rd_i32(uintptr_t p) { return *reinterpret_cast<volatile int32_t*>(p); }
+inline float z_rd_f32(uintptr_t p) { return *reinterpret_cast<volatile float*>(p); }
+inline uint8_t z_rd_u8(uintptr_t p) { return *reinterpret_cast<volatile uint8_t*>(p); }
+
+bool is_zombie_vptr(uint32_t vptr) {
+    if (!g_base || vptr < static_cast<uint32_t>(g_base)) return false;
+    uint32_t rel = vptr - static_cast<uint32_t>(g_base);
+    int lo = 0, hi = static_cast<int>(kZombieVptrCount) - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        uint32_t v = kZombieVptrOffsets[mid];
+        if (v == rel) return true;
+        if (v < rel) lo = mid + 1; else hi = mid - 1;
+    }
+    return false;
+}
+
+// 0x30AE28：所有 BoardEntity 的统一 Update 入口。仅白名单内 Zombie 拷贝快照，
+// 随后无条件调用原函数（不能改变游戏更新行为）。
+__attribute__((noinline)) int hk_board_entity_update(uintptr_t self) {
+    if (self >= 0x10000u && (self & 3u) == 0u) {
+        uint32_t vt = z_rd_u32(self);
+        if (is_zombie_vptr(vt)) {
+            int idx = g_zSnapCount;
+            if (idx >= 0 && idx < kMaxZombies) {
+                ZombieSnap& s = g_zSnaps[idx];
+                s.self = self;
+                s.vptrRel = vt - static_cast<uint32_t>(g_base);
+                s.state = z_rd_i32(self + Z_STATE);
+                s.flags = z_rd_u32(self + Z_FLAGS);
+                s.helmType = z_rd_i32(self + Z_HELM_TYPE);
+                s.beingDestroyed = z_rd_u8(self + Z_BEING_DESTROYED);
+                s.mowedDown = z_rd_u8(self + Z_WAS_MOWED_DOWN);
+                s.hp = z_rd_f32(self + Z_HP);
+                s.hpMax = z_rd_f32(self + Z_HP_MAX);
+                s.helmHp = z_rd_f32(self + Z_HELM_HP);
+                s.helmHpMax = z_rd_f32(self + Z_HELM_HP_MAX);
+                s.rawX = z_rd_f32(self + Z_RAW_X);
+                s.rawY = z_rd_f32(self + Z_RAW_Y);
+                s.z = z_rd_f32(self + Z_HEIGHT);
+                s.armorCount = 0;
+                s.armorTruncated = 0;
+                uintptr_t ab = *reinterpret_cast<volatile uintptr_t*>(self + Z_ARMOR_BEGIN);
+                uintptr_t ae = *reinterpret_cast<volatile uintptr_t*>(self + Z_ARMOR_END);
+                if (ab && ae > ab && ((ae - ab) & 7u) == 0u) {
+                    uintptr_t n = (ae - ab) >> 3;
+                    if (n > kMaxArmorPerZombie) { n = kMaxArmorPerZombie; s.armorTruncated = 1; }
+                    s.armorCount = static_cast<uint8_t>(n);
+                    for (uintptr_t i = 0; i < n; ++i) {
+                        uint32_t lo = z_rd_u32(ab + i * 8);
+                        uint32_t hi = z_rd_u32(ab + i * 8 + 4);
+                        s.armorHandles[i] = (static_cast<uint64_t>(hi) << 32) | lo;
+                    }
+                }
+                g_zSnapCount = idx + 1;
+                ++g_zCapturedTotal;
+            }
+        }
+    }
+    return g_origBoardEntityUpdate ? g_origBoardEntityUpdate(self) : 0;
+}
+
+// 0x30AF28：所有 BoardEntity 的统一 Draw 入口。用白名单识别本帧实际被绘制的
+// Zombie（不含仅在 Update 阶段存在但未绘制的对象），作为僵尸血量可见性门控。
+// 因此无植物时也能显示；奖励/结算/暂停过渡中未绘制僵尸则隐藏。
+__attribute__((noinline)) int hk_board_entity_draw_brief(uintptr_t self, uintptr_t gfx) {
+    if (self >= 0x10000u && (self & 3u) == 0u && is_zombie_vptr(z_rd_u32(self))) {
+        g_lastZombieDrawSeq = g_frameSeq;
+    }
+    g_entityDrawCount.fetch_add(1, std::memory_order_relaxed);
+    return g_origBoardEntityDraw ? g_origBoardEntityDraw(self, gfx) : 0;
+}
+
 using WeakIsValidFn = int (*)(uintptr_t wp);
 using RegistryFn    = int (*)();
 using MakeIterFn    = void (*)(uintptr_t out, int reg, uintptr_t wp);
@@ -396,6 +533,11 @@ bool draw_plant(uintptr_t plant) {
 
 void overlay_draw() {
     load_persisted_if_needed();
+#ifdef __arm__
+    // hook 在上一帧更新阶段填满 g_zSnaps；这里取走本帧快照并清空累加器。
+    const int zSnapCount = g_zSnapCount;
+    g_zSnapCount = 0;
+#endif
     if (!g_enabled.load(std::memory_order_acquire)) return;
 #ifdef __arm__
     uintptr_t base = lzt_core::base();
@@ -405,20 +547,22 @@ void overlay_draw() {
     uintptr_t board = get_board();
     if (!board) return;
 
-#ifdef __arm__
-    // 每帧序号：本帧原 Draw 中若未调用 Plant::Draw（奖励/道具展示、过场等），
-    // g_lastPlantDrawSeq 不会等于刚自增后的 seq-1，则不绘制血量。
+    // 每帧序号：分别看 Plant::Draw 与 BoardEntity 统一 Draw 本帧是否被调用。
+    // 植物仍要求 Plant::Draw；僵尸要求任意 BoardEntity 被绘制（无需先有植物），
+    // 奖励/结算/过场不绘制棋盘实体时两者都隐藏。
     ++g_frameSeq;
+    const bool plantsDrawn = (g_lastPlantDrawSeq + 1ULL == g_frameSeq);
+    const bool zombiesDrawnThisFrame = (g_lastZombieDrawSeq + 1ULL == g_frameSeq);
+    const bool zombieDrawNeeded = zombiesDrawnThisFrame && zSnapCount > 0;
     static bool s_visHiddenLogged = false;
-    if (g_lastPlantDrawSeq + 1ULL != g_frameSeq) {
+    if (!plantsDrawn) {
         if (!s_visHiddenLogged) {
-            lzt_core::log_write("[HP][HIDE] plants not drawn this frame (seq=%llu lastPlantDraw=%llu) -> hide HP",
-                g_frameSeq, g_lastPlantDrawSeq);
+            lzt_core::log_write("[HP][HIDE] plants not drawn this frame (seq=%llu lastPlantDraw=%llu) -> hide plant HP; zombies=%d",
+                g_frameSeq, g_lastPlantDrawSeq, zSnapCount);
             s_visHiddenLogged = true;
         }
-        return;
-    }
-    if (s_visHiddenLogged) {
+        if (!zombieDrawNeeded) return;
+    } else if (s_visHiddenLogged) {
         lzt_core::log_write("[HP][SHOW] plants drawn again (seq=%llu) -> show HP", g_frameSeq);
         s_visHiddenLogged = false;
     }
@@ -451,7 +595,6 @@ void overlay_draw() {
             }
         }
     }
-#endif
 
     GLint prevProg = 0, prevActive = GL_TEXTURE0, prevTex = 0, prevFbo = 0;
     GLint prevVp[4] = {0, 0, 0, 0};
@@ -506,7 +649,7 @@ void overlay_draw() {
     uintptr_t begin = *reinterpret_cast<volatile uintptr_t*>(subsys + PGSUBSYS_GROUPS_BEGIN);
     uintptr_t end = *reinterpret_cast<volatile uintptr_t*>(subsys + PGSUBSYS_GROUPS_END);
     int drawn = 0, groups = 0, plants = 0;
-    if (begin && end && end > begin && (end - begin) <= 4096 * 8) {
+    if (plantsDrawn && begin && end && end > begin && (end - begin) <= 4096 * 8) {
         // 先把要画的 label 收集起来，再统一切到纹理 program 画数字。
         struct BarItem { float x, y, frac; float halfTile; char label[32]; };
         static BarItem items[256];
@@ -660,6 +803,146 @@ void overlay_draw() {
         if (s_logged < 2) { ++s_logged; lzt_core::log_write("[HP] text drawn=%d glerr=0x%x locColor=%d locTex=%d", drawn, (unsigned)glGetError(), (int)g_texLocColor, (int)g_texLocTex); }
     }
 
+    // 2) 僵尸血量：数据来自本帧 0x30AE28 Update hook 的标量快照。
+    //    显示“当前有效总血”= 本体 m_hitpoints + 头盔 m_helmHitpoints + 各 Armor.m_health，
+    //    与游戏内部 sub_8EF530 的当前总血口径一致。位置由 BoardEntity rawX/rawY/z 按
+    //    Zombie::Draw 同源的 Board→GL 公式映射；字号跟随视口高度，置于头顶上方。
+    int zombiesDrawn = 0;
+    if (zombieDrawNeeded && zSnapCount > 0) {
+        uintptr_t uiCtx = *reinterpret_cast<volatile uintptr_t*>(g_base + OFF_G_UIScaleContext);
+        float uiScale = uiCtx ? z_rd_f32(uiCtx + UISCALE_VALUE) : 0.0f;
+        int camRX = static_cast<int>(z_rd_i32(board + BOARD_CAM_RENDER_X));
+        int camRY = static_cast<int>(z_rd_i32(board + 40));
+        float boardScale = z_rd_f32(board + BOARD_280);
+        float b281 = z_rd_f32(board + BOARD_281);
+        float b282 = z_rd_f32(board + 868);
+        uintptr_t disp = *reinterpret_cast<volatile uintptr_t*>(g_base + OFF_G_DisplayInfo);
+        int dispW = disp ? static_cast<int>(z_rd_i32(disp + DISPLAYINFO_SCREEN_WIDTH)) : 0;
+        int dispH = disp ? static_cast<int>(z_rd_i32(disp + DISPLAYINFO_SCREEN_HEIGHT)) : 0;
+        const bool geomOk = dispW > 0 && dispH > 0 && std::isfinite(uiScale) && uiScale > 0.01f && uiScale < 100.0f
+            && std::isfinite(boardScale) && boardScale > 0.05f && boardScale < 10.0f
+            && std::isfinite(b281) && std::isfinite(b282);
+        float rScaleX = dispW > 0 ? g_viewW / static_cast<float>(dispW) : 0.0f;
+        float rScaleY = dispH > 0 ? g_viewH / static_cast<float>(dispH) : 0.0f;
+        float tileH = 76.0f * uiScale * boardScale * rScaleY; // 一整格屏幕高度（高/低视角自动缩放）
+        float zFontPx = g_viewH * 0.034f;
+        if (zFontPx < 16.0f) zFontPx = 16.0f;
+        if (zFontPx > 72.0f) zFontPx = 72.0f;
+        if (geomOk && tileH > 4.0f && tileH < 1000.0f) {
+            glUseProgram(g_texProg);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, g_tex);
+            glUniform1i(g_texLocTex, 0);
+            glEnableVertexAttribArray(0);
+            glEnableVertexAttribArray(1);
+
+            static uintptr_t s_seenSelf[64];
+            static int s_seenTotal[64];
+            static unsigned long long s_seenFrame[64];
+            static int s_seenCount = 0;
+            static unsigned long long s_posLastFrame = 0;
+            static bool s_posFirst = true;
+            static bool s_zDrawReported = false;
+            const bool logPosNow = s_posFirst || (g_frameSeq - s_posLastFrame >= 180ULL);
+            int posLoggedThisFrame = 0;
+
+            for (int zi = 0; zi < zSnapCount && zi < kMaxZombies; ++zi) {
+                const ZombieSnap& s = g_zSnaps[zi];
+                // 存活过滤：见 z_fields/REPORT.md §3。秒杀只置 flags bit21 不清 HP，必须检查。
+                if (!(s.hp > 0.0f) || !std::isfinite(s.hp) || s.hp > 1.0e7f) continue;
+                if (!(s.hpMax > 0.0f) || !std::isfinite(s.hpMax) || s.hpMax > 1.0e7f) continue;
+                if ((s.flags & Z_FLAG_DOOMED) != 0u) continue;
+                if (s.beingDestroyed != 0 || s.mowedDown != 0) continue;
+                if ((s.state >= 3 && s.state <= 8) || s.state == 14) continue;
+
+                // 护甲层：弱引用在此解析（generation 校验防悬垂）；只读当前/最大生命。
+                float armorCur = 0.0f, armorMax = 0.0f;
+                int armorOk = 0;
+                for (int ai = 0; ai < s.armorCount; ++ai) {
+                    uintptr_t ap = resolve_weak(reinterpret_cast<uintptr_t>(&s.armorHandles[ai]));
+                    if (!ap || (ap & 3u) != 0u) continue;
+                    if ((z_rd_u32(ap + ARMOR_FLAGS_OVERRIDE) & 8u) != 0u) continue;
+                    float ah = z_rd_f32(ap + ARMOR_HEALTH);
+                    float am = z_rd_f32(ap + ARMOR_HEALTH_MAX);
+                    if (!std::isfinite(ah) || ah < 0.0f || ah > 1.0e7f) continue;
+                    if (!std::isfinite(am) || am < 0.0f || am > 1.0e7f) am = 0.0f;
+                    armorCur += ah;
+                    armorMax += am;
+                    ++armorOk;
+                }
+                float helmHp = (std::isfinite(s.helmHp) && s.helmHp > 0.0f && s.helmHp < 1.0e7f) ? s.helmHp : 0.0f;
+                float maxHelm = (s.helmType != 0 && std::isfinite(s.helmHpMax) && s.helmHpMax > 0.0f && s.helmHpMax < 1.0e7f) ? s.helmHpMax : 0.0f;
+                float total = s.hp + helmHp + armorCur;
+                if (!(total > 0.0f) || !std::isfinite(total) || total > 1.0e8f) continue;
+                float shownMax = s.hpMax + maxHelm + armorMax;
+
+                if (!std::isfinite(s.rawX) || !std::isfinite(s.rawY) || !std::isfinite(s.z)) continue;
+                if (s.rawX <= 0.0f || s.rawX > 100000.0f || s.rawY <= 0.0f || s.rawY > 100000.0f) continue;
+                if (s.z < -1000.0f || s.z > 1000.0f) continue;
+                // Zombie::Draw 使用 (rawX, rawY-z)，没有植物的 -17.5 锚点修正。
+                float boardX = b281 + boardScale * (uiScale * s.rawX - b281 + static_cast<float>(camRX));
+                float boardY = b282 + boardScale * (uiScale * (s.rawY - s.z) - b282 + static_cast<float>(camRY));
+                if (!std::isfinite(boardX) || !std::isfinite(boardY)) continue;
+                float sx = boardX * rScaleX;
+                float sy = boardY * rScaleY;
+                if (sx < -g_viewW * 0.1f || sx > g_viewW * 1.1f || sy < -tileH || sy > g_viewH + tileH) continue;
+
+                int shown = static_cast<int>(total + 0.5f);
+                if (shown < 0) shown = 0;
+                char label[24];
+                snprintf(label, sizeof(label), "%d", shown);
+                float tw = text_width(label, zFontPx);
+                float tx = sx - tw * 0.5f;
+                // 数字底边抬到脚底上方 kZombieHeadLiftTiles 格高，再上移一个字高，使整行位于头顶上方。
+                float ty = sy - kZombieHeadLiftTiles * tileH - zFontPx;
+                if (ty > g_viewH) continue;
+                // 低视角最上方一行的头顶已贴近屏幕上沿，数字改贴屏幕上沿，不能整条丢掉。
+                if (ty < 2.0f) ty = 2.0f;
+                float sh = zFontPx >= 28.0f ? zFontPx * 0.045f : 1.2f;
+                draw_text(tx + sh, ty + sh, label, zFontPx, 0.02f, 0.02f, 0.02f, 0.92f);
+                draw_text(tx, ty, label, zFontPx, 1.0f, 0.16f, 0.12f, 1.0f);
+                ++zombiesDrawn;
+
+                // ---- 限频诊断日志：[HP][ZOMBIE] 首次出现 / [HP][ZHP] 数值变化 / [HP][ZPOS] 位置标定 ----
+                int si = -1;
+                for (int k = 0; k < s_seenCount; ++k) if (s_seenSelf[k] == s.self) { si = k; break; }
+                if (si < 0) {
+                    if (s_seenCount < 64) {
+                        si = s_seenCount++;
+                        s_seenSelf[si] = s.self;
+                        s_seenTotal[si] = shown;
+                        s_seenFrame[si] = g_frameSeq;
+                    }
+                    if (s_seenCount <= 24) {
+                        lzt_core::log_write("[HP][ZOMBIE] first self=%p vtRel=0x%x total=%d hp=%.2f/%.2f helm=(type=%d %.2f max=%.2f) armor=%.2f/%.2f(v=%d) state=%d flags=0x%x raw=(%.2f,%.2f,%.2f) row=%d col=%d",
+                            (void*)s.self, s.vptrRel, shown, (double)s.hp, (double)s.hpMax, s.helmType, (double)helmHp, (double)maxHelm,
+                            (double)armorCur, (double)armorMax, armorOk, s.state, s.flags, (double)s.rawX, (double)s.rawY, (double)s.z,
+                            static_cast<int>((s.rawY - 160.0f) / 76.0f), static_cast<int>((s.rawX - 200.0f) / 64.0f));
+                    }
+                } else if (s_seenTotal[si] != shown && (g_frameSeq - s_seenFrame[si] >= 15ULL)) {
+                    lzt_core::log_write("[HP][ZHP] self=%p total %d -> %d (hp=%.2f/%.2f helm=%.2f armor=%.2f sumMax=%.2f) state=%d flags=0x%x",
+                        (void*)s.self, s_seenTotal[si], shown, (double)s.hp, (double)s.hpMax, (double)helmHp, (double)armorCur, (double)shownMax, s.state, s.flags);
+                    s_seenTotal[si] = shown;
+                    s_seenFrame[si] = g_frameSeq;
+                }
+                if (logPosNow && posLoggedThisFrame < 8) {
+                    ++posLoggedThisFrame;
+                    lzt_core::log_write("[HP][ZPOS] f=%llu self=%p total=%d hp=%.2f helm=%.2f armor=%.2f(v=%d) state=%d flags=0x%x raw=(%.2f,%.2f,%.2f) row=%d col=%d ui=%.4f camR=(%d,%d) b280=%.4f b281=%.1f b282=%.1f board=(%.1f,%.1f) sx=%.1f sy=%.1f tileH=%.1f font=%.1f labelY=%.1f view=%.0fx%.0f disp=%dx%d",
+                        g_frameSeq, (void*)s.self, shown, (double)s.hp, (double)helmHp, (double)armorCur, armorOk, s.state, s.flags,
+                        (double)s.rawX, (double)s.rawY, (double)s.z, static_cast<int>((s.rawY - 160.0f) / 76.0f), static_cast<int>((s.rawX - 200.0f) / 64.0f),
+                        (double)uiScale, camRX, camRY, (double)boardScale, (double)b281, (double)b282, (double)boardX, (double)boardY,
+                        (double)sx, (double)sy, (double)tileH, (double)zFontPx, (double)ty, (double)g_viewW, (double)g_viewH, dispW, dispH);
+                }
+            }
+            if (posLoggedThisFrame > 0) { s_posLastFrame = g_frameSeq; s_posFirst = false; }
+            if (zombiesDrawn > 0 && !s_zDrawReported) {
+                s_zDrawReported = true;
+                lzt_core::log_write("[HP][ZDRAW] viewport=%dx%d captured=%d drawn=%d entityDrawCalls=%u",
+                    static_cast<int>(g_viewW), static_cast<int>(g_viewH), zSnapCount, zombiesDrawn, g_entityDrawCount.load(std::memory_order_relaxed));
+            }
+        }
+    }
+
     // 还原 GL 状态
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
@@ -689,13 +972,27 @@ void on_engine_ready(uintptr_t base) {
     if (!base) return;
     g_base = base;
 #ifdef __arm__
-    lzt_core::log_write("[HP] engine ready base=%p; plant list via Board+1348 PlantGroupSubsystem (v7a)",
+    lzt_core::log_write("[HP] engine ready base=%p; plant list via Board+1348 PlantGroupSubsystem; zombies via BoardEntity::Update slot 0x30AE28 (v7a)",
                         reinterpret_cast<void*>(base));
     {
         void* orig = nullptr;
         bool ok = lzt_hooks::install(base + 0xEEC318, reinterpret_cast<void*>(&hk_plant_draw_brief), &orig, g_plantDrawTramp);
         if (ok && orig) g_origPlantDraw = reinterpret_cast<PlantDrawHookFn>(orig);
         lzt_core::log_write("[HP] Plant::Draw visibility hook @+0xEEC318 ok=%d orig=%p", ok ? 1 : 0, orig);
+    }
+    {
+        void* orig = nullptr;
+        bool ok = lzt_hooks::install(base + OFF_ZOMBIE_UPDATE_SLOT, reinterpret_cast<void*>(&hk_board_entity_update), &orig, g_zUpdateTramp);
+        if (ok && orig) g_origBoardEntityUpdate = reinterpret_cast<BoardEntityUpdateFn>(orig);
+        lzt_core::log_write("[HP][ZOMBIE] BoardEntity::Update hook @+0x%lx ok=%d orig=%p vptrWhitelist=%u",
+                            static_cast<unsigned long>(OFF_ZOMBIE_UPDATE_SLOT), ok ? 1 : 0, orig, kZombieVptrCount);
+    }
+    {
+        void* orig = nullptr;
+        bool ok = lzt_hooks::install(base + OFF_BOARD_ENTITY_DRAW, reinterpret_cast<void*>(&hk_board_entity_draw_brief), &orig, g_entityDrawTramp);
+        if (ok && orig) g_origBoardEntityDraw = reinterpret_cast<BoardEntityDrawFn>(orig);
+        lzt_core::log_write("[HP][ZOMBIE] BoardEntity::Draw visibility hook @+0x%lx ok=%d orig=%p",
+                            static_cast<unsigned long>(OFF_BOARD_ENTITY_DRAW), ok ? 1 : 0, orig);
     }
 
 #else

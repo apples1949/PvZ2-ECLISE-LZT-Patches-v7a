@@ -10,10 +10,12 @@ Plants vs. Zombies 2（ECLISE 9.8.1 / ROW 9.8.1 汉化适配，**armeabi-v7a**�
 
 | 文件 | 说明 | 大小 | MD5 |
 |---|---|---|---|
-| `ECLISE_framework_signed.apk` | PvZ2 ECLISE 9.8.1 已内嵌本框架的签名 APK（仅 `lib/armeabi-v7a`） | 32,237,638 B | `89b8c38a1d9b68b8dd67f1d5ff36a6db` |
-| `ROW_981_framework_signed.apk` | ROW 9.8.1 已内嵌本框架的签名 APK（仅 `lib/armeabi-v7a`） | 30,412,505 B | `584041c9cbacd99742a765b70e1d7c8d` |
+| `ECLISE_framework_signed.apk` | PvZ2 ECLISE 9.8.1 已内嵌本框架的签名 APK（仅 `lib/armeabi-v7a`） | 32,241,734 B | `f572fa89b00279ef56b231c166b24ed8` |
+| `ROW_981_framework_signed.apk` | ROW 9.8.1 已内嵌本框架的签名 APK（仅 `lib/armeabi-v7a`） | 30,416,601 B | `38113f2d5373298d0b9bfda1b4f36e03` |
 
 > 两个 APK 均使用同一发布签名，可直接覆盖安装同签名的旧版本；**不要**直接覆盖官方/其他签名版本。安装前建议备份存档。
+
+> **v1.0.1 验证状态**：编译、签名、模拟器启动/植物血量冒烟通过；僵尸血量已实现并接入 `[HP][ZOMBIE]`/`[HP][ZHP]`/`[HP][ZPOS]` 日志，但截至发布时尚未取得真机运行日志与截图验证，实际显示效果请以更新后的真机日志为准。
 
 ## 功能一览
 
@@ -26,10 +28,11 @@ Plants vs. Zombies 2（ECLISE 9.8.1 / ROW 9.8.1 汉化适配，**armeabi-v7a**�
 - **性能浮层**：两行 `FPS: xx` 与 `<used>/<total>MB`（无 Memory/Glyph 字样），四角可选；启动即读取持久化配置，无需先打开 Patches 页。
 - **卡牌冷却倒计时**：非传送带关卡在左侧卡槽中心显示黄色倒计时（含冷却占位排序）；启动即读取开关，无需进入 Patches 页。
 - **植物血量数字**：红色数字显示植物当前血量（单数值，无血条/上限）；按 Board/Graphics 引擎公式动态换算 X/Y 与高/低视角缩放，手机上在植物所在格内底部显示；暂停界面与过关/奖励（新植物展示等不渲染植物的界面）隐藏，恢复后自动显示。
+- **僵尸血量数字（新增，待真机复测）**：通过 PVZDB 表 67 对应的每帧 Zombie 更新入口采集快照，按 RTTI 白名单过滤；显示当前有效总血（本体 + 头盔 + Armor 层）单数值，红色阴影样式与植物一致；位置用 Zombie `rawX/rawY/z` 同源 Board→GL 公式并置于头顶上方；只在当前帧确有 Zombie 被绘制且非暂停时显示，自动跳过死亡/待销毁/被割草机碾压对象。详细逆向、字段类型与限制见 `docs/开发报告_设置页扩展与补丁开关.md` 第四十四节。
 
 ### 已知限制 / 未完成
 - 仅发布 `armeabi-v7a`（手机验证路径）；`arm64-v8a` 只编译保留，未在 arm64 真机验证。
-- 僵尸/障碍物血量**尚未实现**（已定位 Zombie 生命值字段，但尚未找到可靠枚举/坐标路径）。
+- 僵尸血量已实现，但**尚缺真实僵尸的真机/模拟器运行日志与像素级复测**（PvZ2Native 模拟器在活动关卡十余秒后原生 `NULL CALL @0x586494` 停摆；发布时手机未连接）；障碍物 GridItem 血量仍属后续扩展，未实现。
 - 暂停隐藏依靠全局时钟冻结 ≥4 帧判断；若个别设备暂停仍推进该时钟，需要进一步改用 Board 暂停标志。
 - 真机 CDN 外置覆盖当前不生效（`legacy_patches` 为避免真机 SIGABRT 已跳过 CDN cave；`CDNLoadRTON` 仅 arm64 实现）。
 - 截图/报告中的调试日志会写入：`/sdcard/Android/data/com.ea.game.pvz2_app/files/settingsframework.log`。
@@ -64,7 +67,7 @@ python build_variants.py --ndk /path/to/android-ndk-r26b
 ## 调试日志
 
 - 文件：`/sdcard/Android/data/com.ea.game.pvz2_app/files/settingsframework.log`
-- 主要标签：`[PATCH]`、`[CARDCD]`、`[HP]`、`[HP][POS]`、`[HP][PAUSE]`、`[HP][HIDE]/[SHOW]`、`[RFL]`、`[RFL][CAM]`、`[RFL][PERF]`、`View Angle`、`H1 FINAL`/`DEFER FINAL`。
+- 主要标签：`[PATCH]`、`[CARDCD]`、`[HP]`、`[HP][POS]`、`[HP][ZOMBIE]`、`[HP][ZHP]`、`[HP][ZPOS]`、`[HP][ZDRAW]`、`[HP][PAUSE]`、`[HP][HIDE]/[SHOW]`、`[RFL]`、`[RFL][CAM]`、`[RFL][PERF]`、`View Angle`、`H1 FINAL`/`DEFER FINAL`。
 - 配置文件同目录：`lzt_view_angle.cfg`、`lzt_auto_pickup.cfg`、`lzt_i18n.cfg`。
 
 ## Credits / 上游
